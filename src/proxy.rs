@@ -8,14 +8,13 @@ use crate::probe::BackendProbe;
 use crate::tls::{build_frontend_tls, build_upstream_tls};
 use crate::transform::{PrebufferDisposition, request_url};
 use crate::writer::SqliteWriterHandle;
-use anyhow::{Context, anyhow};
-use rama::graceful::{Shutdown, default_signal};
+use anyhow::anyhow;
+use rama::graceful::{Scope, default_signal};
 use rama::http::client::{EasyHttpConnectorBuilder, HttpPooledConnectorConfig};
 use rama::http::{
     Body, Request, Response, StatusCode, body::util::BodyExt, header,
     layer::required_header::AddRequiredRequestHeadersLayer, server::HttpServer,
 };
-use rama::rt::Executor;
 use rama::service::{BoxService, service_fn};
 use rama::tcp::server::TcpListenerBuilder;
 use rama::tcp::{TcpStream, client::service::TcpConnector};
@@ -24,7 +23,6 @@ use rama::tls::server::TlsServerConfig;
 use rama::{Layer, Service};
 use std::convert::Infallible;
 use std::future::Future;
-use std::pin::Pin;
 use tokio::sync::oneshot;
 use tracing::{info, warn};
 
@@ -99,9 +97,10 @@ impl ProxyApp {
         let frontend_tls = self.frontend_tls.clone();
 
         let task = tokio::spawn(async move {
-            let shutdown = Shutdown::new(wait_for_shutdown_signal(stop_rx, default_signal()));
-            let exec = Executor::graceful(shutdown.guard());
-            let listener = TcpListenerBuilder::new(exec.clone())
+            let scope = Scope::new()
+                .with_signal(wait_for_shutdown_signal(stop_rx, default_signal()))
+                .with_grace(cfg.graceful_shutdown_timeout);
+            let listener = TcpListenerBuilder::new(&scope)
                 .bind_address(cfg.listen_addr)
                 .await
                 .map_err(|err| anyhow!("bind frontend TCP listener: {err}"))?;
@@ -121,58 +120,32 @@ impl ProxyApp {
                 "proxy listener ready"
             );
 
-            let mut serve_future: Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send>> =
-                match http_mode {
-                    ResolvedHttpMode::Auto => {
-                        let http_service = HttpServer::auto(exec).service(service_fn(move |req| {
-                            let service = service.clone();
-                            async move { service.handle(req).await }
-                        }));
-                        Box::pin(async move {
-                            listener
-                                .serve(TlsAcceptorLayer::new(frontend_tls).into_layer(http_service))
-                                .await;
-                            Ok(())
-                        })
-                    }
-                    ResolvedHttpMode::Http1 => {
-                        let http_service =
-                            HttpServer::new_http1(exec).service(service_fn(move |req| {
-                                let service = service.clone();
-                                async move { service.handle(req).await }
-                            }));
-                        Box::pin(async move {
-                            listener
-                                .serve(TlsAcceptorLayer::new(frontend_tls).into_layer(http_service))
-                                .await;
-                            Ok(())
-                        })
-                    }
-                    ResolvedHttpMode::Http2 => {
-                        let http_service =
-                            HttpServer::new_h2(exec).service(service_fn(move |req| {
-                                let service = service.clone();
-                                async move { service.handle(req).await }
-                            }));
-                        Box::pin(async move {
-                            listener
-                                .serve(TlsAcceptorLayer::new(frontend_tls).into_layer(http_service))
-                                .await;
-                            Ok(())
-                        })
-                    }
-                };
-
-            let mut shutdown_future =
-                Box::pin(shutdown.shutdown_with_limit(cfg.graceful_shutdown_timeout));
-
-            tokio::select! {
-                result = &mut serve_future => result?,
-                result = &mut shutdown_future => {
-                    result.context("graceful proxy shutdown failed")?;
-                    serve_future.await?;
+            let service = service_fn(move |req| {
+                let service = service.clone();
+                async move { service.handle(req).await }
+            });
+            let tls = TlsAcceptorLayer::new(frontend_tls);
+            match http_mode {
+                ResolvedHttpMode::Auto => {
+                    listener
+                        .serve(tls.into_layer(HttpServer::auto(&scope).service(service)))
+                        .await;
+                }
+                ResolvedHttpMode::Http1 => {
+                    listener
+                        .serve(tls.into_layer(HttpServer::new_http1(&scope).service(service)))
+                        .await;
+                }
+                ResolvedHttpMode::Http2 => {
+                    listener
+                        .serve(tls.into_layer(HttpServer::new_h2(&scope).service(service)))
+                        .await;
                 }
             }
+            scope
+                .join()
+                .await
+                .map_err(|err| anyhow!("graceful proxy shutdown failed: {err}"))?;
 
             Ok(())
         });
@@ -460,19 +433,18 @@ pub(crate) fn build_upstream_client(
         ..Default::default()
     };
 
-    let builder = EasyHttpConnectorBuilder::new()
-        .with_custom_transport_connector(transport_connector)
+    let builder = EasyHttpConnectorBuilder::default()
+        .with_custom_tcp_connector(transport_connector)
         .with_default_dns_connector()
-        .without_tls_proxy_support()
         .without_proxy_support()
         .with_tls_support_using_rustls_and_default_http_version(
             tls_config,
             cfg.upstream_default_version(),
         )
-        .with_default_http_connector::<Body>(Executor::default())
-        .map_connector(|connector| connector.boxed())
-        .try_with_connection_pool(pool_config)
-        .map_err(|err| anyhow!("enable upstream connection pool: {err}"))?;
+        .with_default_http_connector::<Body>()
+        .with_connection_pool(pool_config)
+        .without_https_discovery()
+        .without_alt_svc();
 
     let client = AddRequiredRequestHeadersLayer::new()
         .into_layer(builder.build_client())
