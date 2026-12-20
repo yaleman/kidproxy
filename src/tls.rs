@@ -2,7 +2,7 @@ use crate::config::{ResolvedHttpMode, RuntimeConfig};
 use anyhow::{Context, bail};
 use rama::crypto::pki_types::{CertificateDer, PrivateKeyDer};
 use rama::extensions::Extensions;
-use rama::net::address::Host;
+use rama::net::tls::ServerName;
 
 use rama::tls::client::{NegotiatedTlsParameters, TlsClientConfig};
 use rama::tls::fingerprint::{Ja3, Ja4};
@@ -85,7 +85,9 @@ pub fn build_upstream_tls(
         client_config.set_keylog(KeyLogIntent::Environment);
     }
 
-    let server_name = Host::try_from(cfg.upstream_sni.as_str())
+    let server_name = cfg
+        .upstream_sni
+        .parse::<ServerName>()
         .map_err(|err| anyhow::anyhow!("invalid upstream SNI host: {err}"))?;
 
     Ok(client_config

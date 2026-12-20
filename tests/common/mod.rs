@@ -12,11 +12,10 @@ use kidproxy::transform::{TransformConfig, TransformRuleFile};
 use kidproxy::writer::{SqliteWriterHandle, spawn_writer};
 use rama::Layer;
 use rama::crypto::pki_types::{CertificateDer, PrivateKeyDer};
-use rama::graceful::Shutdown;
+use rama::graceful::Scope;
 use rama::http::{
     Body, Request, Response, StatusCode, body::util::BodyExt, header, server::HttpServer,
 };
-use rama::rt::Executor;
 use rama::service::service_fn;
 use rama::tcp::server::TcpListener;
 use rama::tls::rustls::server::TlsAcceptorLayer;
@@ -320,11 +319,12 @@ async fn start_backend(base: &Path) -> anyhow::Result<BackendHarness> {
     let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), unused_port()?);
     let hits = Arc::new(AtomicUsize::new(0));
     let (stop_tx, stop_rx) = oneshot::channel();
-    let shutdown = Shutdown::new(async move {
-        let _ = stop_rx.await;
-    });
-    let exec = Executor::graceful(shutdown.guard());
-    let listener = TcpListener::build(exec.clone())
+    let scope = Scope::new()
+        .with_signal(async move {
+            let _ = stop_rx.await;
+        })
+        .with_grace(std::time::Duration::from_secs(2));
+    let listener = TcpListener::build(&scope)
         .bind_address(addr)
         .await
         .map_err(|err| anyhow!("bind backend listener: {err}"))?;
@@ -332,26 +332,18 @@ async fn start_backend(base: &Path) -> anyhow::Result<BackendHarness> {
     let hits_for_service = hits.clone();
 
     let task = tokio::spawn(async move {
-        let http_service = HttpServer::new_http1(exec).service(service_fn(move |req: Request| {
-            let hits = hits_for_service.clone();
-            async move { backend_response(req, hits).await }
-        }));
-        let mut serve_future = Box::pin(async move {
-            listener
-                .serve(TlsAcceptorLayer::new(tls).into_layer(http_service))
-                .await;
-            Ok::<(), anyhow::Error>(())
-        });
-        let mut shutdown_future =
-            Box::pin(shutdown.shutdown_with_limit(std::time::Duration::from_secs(2)));
-
-        tokio::select! {
-            result = &mut serve_future => result?,
-            result = &mut shutdown_future => {
-                result.context("graceful backend shutdown failed")?;
-                serve_future.await?;
-            }
-        }
+        let http_service =
+            HttpServer::new_http1(&scope).service(service_fn(move |req: Request| {
+                let hits = hits_for_service.clone();
+                async move { backend_response(req, hits).await }
+            }));
+        listener
+            .serve(TlsAcceptorLayer::new(tls).into_layer(http_service))
+            .await;
+        scope
+            .join()
+            .await
+            .context("graceful backend shutdown failed")?;
 
         Ok(())
     });

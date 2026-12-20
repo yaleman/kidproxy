@@ -39,17 +39,17 @@ impl SharedExchangeCapture {
         let client_ip = client_from_headers.or_else(|| {
             socket_info
                 .as_ref()
-                .map(|info| info.peer_addr().ip_addr.to_string())
+                .map(|info| info.peer_addr().ip_addr().to_string())
         });
-        let client_port = socket_info.as_ref().map(|info| info.peer_addr().port);
+        let client_port = socket_info.as_ref().map(|info| info.peer_addr().port());
         let proxy_local_ip = socket_info
             .as_ref()
             .and_then(|info| info.local_addr())
-            .map(|addr| addr.ip_addr.to_string());
+            .map(|addr| addr.ip_addr().to_string());
         let proxy_local_port = socket_info
             .as_ref()
             .and_then(|info| info.local_addr())
-            .map(|addr| addr.port)
+            .map(|addr| addr.port())
             .or(Some(cfg.listen_addr.port()));
 
         Self(Arc::new(Mutex::new(ExchangeCapture {
